@@ -13,6 +13,8 @@ Status: tested on localhost against a fake agent (identical speed, +0.2ms delay)
 - `exp/` — measurement scripts from the original experiment.
 - `SPIKE.md` — the original question and verified protocol facts.
 - `FINDINGS.md` — the verdict with measured numbers.
+- `SPEC.md` — the draft v1 relay architecture and protocol specification.
+- `reviews/` — model validation passes for the specification.
 
 ## Quick start
 
