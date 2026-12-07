@@ -187,10 +187,12 @@ The application heartbeat is:
 {"type":"heartbeat","tunnel_id":"tun_...","sent_at_ms":1234567890}
 ```
 
-The relay answers `heartbeat-ack` with the same `sent_at_ms`. Agents send a
-heartbeat at least every 15 seconds and reconnect when no heartbeat
-acknowledgement or other tunnel traffic arrives within 45 seconds. The relay
-considers the tunnel dead after 45 seconds without traffic. QUIC transport
+The relay answers `heartbeat-ack` with the same `sent_at_ms`. The relay's
+advertised `heartbeat_interval_ms` must be at most 15000. Agents send a
+heartbeat at that interval (or every 15 seconds when none is advertised) and
+both sides use a dead timeout of three times the interval. Agents reconnect
+when no heartbeat acknowledgement or other tunnel traffic arrives within that
+timeout. QUIC transport
 keepalives may additionally be used, but do not replace the application
 heartbeat. Reconnect uses exponential backoff with jitter. While using the WSS
 fallback, agents re-probe the preferred QUIC/WebTransport tunnel at most once
@@ -241,7 +243,10 @@ enrollment credential. It answers:
 A new authenticated tunnel for the same host replaces older tunnels for new
 signaling. The relay must track `tunnel_id` so a late close or timeout from an
 old tunnel cannot delete the replacement registration. Existing direct client
-sessions are unaffected by tunnel replacement.
+sessions and already joined relayed data paths are unaffected by tunnel
+replacement; losing or replacing the tunnel stops new signaling only. Joined
+relayed paths close only on data-connection failure, `session-close`, or
+revocation.
 
 `scope` values are:
 
@@ -327,14 +332,16 @@ a request/response control message:
 ```
 
 The agent answers with `pairing-response` containing `request_id`, `status`,
-and `body_b64`. Bodies are limited to 16 KiB and requests time out after 10
-seconds.
+and `body_b64`. `body_b64` uses standard padded RFC 4648 section 4 base64.
+Bodies are limited to 16 KiB and requests time out after 10 seconds.
 
 The relay does not interpret the pairing body. The pairing PAKE remains
 end-to-end between client and agent. The exact PAKE is SPAKE2 over
-edwards25519 as specified by the Distance pairing protocol: a one-time
+edwards25519 as specified by Distance pairing protocol v1: a one-time
 six-digit code, identities `distance-client` and `distance-agent`, mutual
-HMAC confirmation, and sealed Ed25519 identity keys. The agent enforces a
+HMAC confirmation, sealed Ed25519 identity keys, and derivation of the
+32-byte pairing session key with HKDF-SHA-256 using salt `distance-pair-v1`
+and info `session`. The agent enforces a
 single pairing window of at most five minutes and at most five wrong attempts
 across all network paths, including relayed attempts. A malicious relay is an
 active network attacker and can spend online guesses, but it cannot silently
@@ -450,7 +457,14 @@ The relay returns a candidate plan:
       "path": "wrtc",
       "transport": "wrtc",
       "rank": 3,
-      "ice_servers": []
+      "ice_servers": [
+        {"urls": ["stun:relay.example:3478"]},
+        {
+          "urls": ["turns:relay.example:443?transport=tcp"],
+          "username": "...",
+          "credential": "..."
+        }
+      ]
     },
     {
       "attempt_id": "attempt_ws_relay",
@@ -485,18 +499,23 @@ The canonical order is:
 2. `wt-relay` — WebTransport to the relay, forwarded to the agent;
 3. `wrtc` — WebRTC, with ICE connectivity checks and TURN fallback;
 4. `ws-direct` or `wss-direct` — WebSocket directly to the agent;
-5. `ws-relay` or `wss-relay` — WebSocket to the relay, forwarded to the agent.
+5. `wss-relay` — secure WebSocket to the relay, forwarded to the agent.
+   Cleartext relayed WebSocket does not exist because it would expose relay
+   routing tokens; cleartext `ws://` is only a direct LAN candidate.
 
 The relay probes or validates paths in this order when building the plan, then
 returns the ordered remaining candidates. The client performs the final race
 because direct reachability depends on the client network.
 
-The client races the first two candidates in the returned plan concurrently,
-not always the two WT paths. For example, when a NATed host has no direct WT
+`candidates` must be sorted in canonical order. `race_group` must contain
+exactly the first `min(2, n)` `attempt_id` values in that array; `rank` is
+informational only. If `race_group` disagrees with array order, the client
+uses array order. The client races those first candidates concurrently, not
+always the two WT paths. For example, when a NATed host has no direct WT
 candidate, the first two may be `wt-relay` and `wrtc`. If only one candidate
 exists, the client tries only that candidate. If the first race batch fails or
 all its budgets expire, the client tries unattempted candidates in canonical
-order.
+array order. The `budgets_ms.ws` key covers both `ws` and `wss` transports.
 
 A candidate succeeds only when all of these have happened:
 
@@ -509,21 +528,23 @@ Recommended budgets are 1.5 seconds per WT racer, 4 seconds for WebRTC
 including ICE and TURN allocation, and 2 seconds per WS/WSS candidate. The
 relay may tune them with `budgets_ms` in the candidate plan.
 
-Attempt failure is classified as `transport`, `e2e-auth`, or `forbidden`. Only
-`transport` failure advances to the next candidate. `e2e-auth` is split into
-two cases. An authenticated denial from the expected paired agent, or a local
-failure proving that the required pairing is absent or revoked, is terminal
-for the connect intent because lower-ranked paths cannot fix it. A wrong-peer
-or malformed handshake failure is candidate-local because a stale direct
-endpoint may now belong to another device; the client may try the next
-candidate. Every fallback must still authenticate the same stored pairing.
-`forbidden` is terminal.
+Attempt failure is classified as `transport`, `e2e-auth`, or `forbidden`.
+`transport` failures and candidate-local `e2e-auth` failures advance to the
+next candidate. A wrong-peer, malformed-handshake, or unauthenticated remote
+key-confirmation failure is candidate-local because a stale direct endpoint
+may now belong to another device. Only a local failure proving that the
+required pairing is absent or revoked is terminal for the connect intent.
+Every fallback must still authenticate the same stored pairing. `forbidden`
+is terminal.
 
 The relay must include usable `ice_servers` for every offered WebRTC
-candidate, whether or not it is in the initial race group, so a fallback
-client never waits for `rtc-transports` while the relay waits for an offer.
-The relay sends the same ICE server information to the agent before forwarding
-an offer or asking it to answer.
+candidate, whether or not it is in the initial race group. That array must
+include a credentialed `turns:<relay-host>:443?transport=tcp` entry whenever
+the relay conforms to this specification. The candidate plan is authoritative
+for the client, which creates its `RTCPeerConnection` and offer without
+waiting for a separate `rtc-transports` message. The relay sends identical
+ICE server information to the agent before forwarding an offer or asking it
+to answer.
 
 ### 8.4 Attempt selection and cancellation
 
@@ -582,7 +603,7 @@ until it reports completion or the relay session expires. Once
 expire it as unused. Relay sessions with no completed winner expire after 60
 seconds.
 
-Failure reporting uses:
+Failure reporting is client-to-relay and uses:
 
 ```json
 {
@@ -595,7 +616,8 @@ Failure reporting uses:
 }
 ```
 
-Explicit closure uses:
+Explicit closure may be sent by the client or relay on the client signaling
+channel, and by the relay on the agent control tunnel. It uses:
 
 ```json
 {
@@ -626,6 +648,11 @@ prepares a relayed candidate, it sends the agent:
   "expires_at": "2026-12-07T20:00:00Z"
 }
 ```
+
+`data_transport` is exactly `"wt"` for a WebTransport data connection or
+`"wss"` for a secure WebSocket data connection. `agent_data_url` must belong
+to the enrolled relay origin or an operator-configured relay origin list; the
+agent must not dial arbitrary URLs supplied in this message.
 
 The agent dials that URL outbound and authenticates with the candidate-scoped
 `agent_data_token` in an `Authorization: Bearer` header on the WebTransport
@@ -687,15 +714,20 @@ rather than URL query parameters, ordinary access logs do not contain them.
 
 The client is the SDP offerer and the agent is the SDP answerer.
 
-The client creates these negotiated data channels before the offer:
+Both client and agent create these negotiated data channels locally with
+identical parameters before applying the SDP offer or answer:
 
-- `control`: reliable and ordered, `negotiated: true`, `id: 0`;
-- `video`: unreliable and unordered, `negotiated: true`, `id: 1`, with
-  retransmission disabled or the closest browser-supported equivalent.
+- `control`: `negotiated: true`, `id: 0`, `ordered: true`;
+- `video`: `negotiated: true`, `id: 1`, `ordered: false`,
+  `maxRetransmits: 0`.
 
+Because the channels are negotiated, neither side waits for `ondatachannel`.
 End-to-end handshake messages travel on `control`.
 
-Before either side creates or answers an offer, the relay sends both sides:
+The client uses the authoritative `ice_servers` from its candidate plan
+without waiting for another message. Before forwarding an offer or asking the
+agent to answer, the relay sends the agent the identical ICE server
+configuration in:
 
 ```json
 {
@@ -899,10 +931,11 @@ The first encrypted control record from the client is `client-auth`:
 }
 ```
 
-The client signs:
+The signed input uses the 32 raw bytes of `transcript_hash`, not its hex
+encoding. The client signs:
 
 ```text
-"distance-e2e-client-auth-v1" || transcript_hash
+ASCII "distance-e2e-client-auth-v1" || transcript_hash_raw_bytes
 ```
 
 with its long-term paired Ed25519 private key.
@@ -916,7 +949,11 @@ ciphertext. The agent signs:
 "distance-e2e-server-auth-v1" || transcript_hash
 ```
 
-with its long-term paired Ed25519 private key.
+with its long-term paired Ed25519 private key. The `transcript_hash` JSON
+field is lowercase hex of those same 32 bytes, and the receiver must verify
+that it equals the locally computed hash. All `base64url` fields in this
+section use unpadded RFC 4648 section 5 base64url. `cert_sha256` and
+`next_cert_sha256` are 64-character lowercase hex SHA-256 digests.
 
 Each side verifies the transcript hash and signature before accepting or
 sending any application message. The agent must send no `displays`,
@@ -1005,8 +1042,11 @@ their encoder keyframe request mechanism.
   encryption keys and record kind. Because one WebSocket is ordered, agents
   must use drop-on-backpressure for video: when the send buffer or write
   latency exceeds the implementation's low-latency watermark, non-key video
-  frames are dropped before being queued rather than allowed to delay control
-  or input. Control writes are never dropped merely because video is behind.
+  frames are dropped before a counter is assigned or encryption happens rather
+  than allowed to delay control or input. After any drop, the agent drops all
+  non-IDR frames until it can send an IDR and immediately requests one from
+  its encoder, so the client does not decode corruption invisibly. Control
+  writes are never dropped merely because video is behind.
 
 ## 13. Relay forwarding requirements
 
@@ -1022,8 +1062,10 @@ Relay forwarding is a splice, not a store-and-forward proxy.
 - Stop reading from the source stream when the destination stream write
   blocks. Never drop a reliable stream merely because a viewer is slow.
 - Apply write deadlines so a dead peer cannot pin a goroutine indefinitely.
-  Reset a relayed stream after 30 seconds with zero forward progress; this is a
-  dead-peer reset, not dropping a slow stream that is still progressing.
+  Reset a relayed stream when bytes are waiting for the destination and none
+  are accepted for 30 seconds. This zero-forward-progress timeout is a
+  dead-peer reset; an idle stream with no bytes waiting is never reset, and a
+  slow stream that is still progressing is not dropped.
 - Bound every queue. When the bound is reached, apply backpressure toward that
   session rather than growing memory.
 - Account bytes and active streams per relay session and enforce operator
