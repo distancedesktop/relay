@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -131,16 +132,29 @@ func (r *Relay) handlePairing(w http.ResponseWriter, req *http.Request) {
 		writeHTTPError(w, http.StatusNotFound, "host-unavailable", "host is offline")
 		return
 	}
+	requestDeadline := nowUTC().Add(r.cfg.PairingTimeout)
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(requestDeadline); err == nil {
+		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+	}
 	req.Body = http.MaxBytesReader(w, req.Body, int64(r.cfg.PairingMaxBody)+1)
 	body, err := io.ReadAll(req.Body)
-	if err != nil || len(body) > r.cfg.PairingMaxBody {
+	if len(body) > r.cfg.PairingMaxBody {
 		writeHTTPError(w, http.StatusRequestEntityTooLarge, "bad-request", "pairing body exceeds 16 KiB")
+		return
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeHTTPError(w, http.StatusRequestTimeout, "expired", "pairing body upload timed out")
+		} else {
+			writeHTTPError(w, http.StatusBadRequest, "bad-request", "pairing body read failed")
+		}
 		return
 	}
 
 	st := &pairRequestState{
 		requestID: randomID("preq_"), hostID: hostID, tunnelID: agent.tunnelID,
-		generation: agent.generation, ch: make(chan PairingResponse, 1), expiresAt: nowUTC().Add(r.cfg.PairingTimeout),
+		generation: agent.generation, ch: make(chan PairingResponse, 1), expiresAt: requestDeadline,
 	}
 	r.mu.Lock()
 	r.pairRequests[st.requestID] = st
@@ -159,7 +173,7 @@ func (r *Relay) handlePairing(w http.ResponseWriter, req *http.Request) {
 		writeHTTPError(w, http.StatusBadGateway, "host-unavailable", "host control tunnel write failed")
 		return
 	}
-	timer := time.NewTimer(r.cfg.PairingTimeout)
+	timer := time.NewTimer(time.Until(requestDeadline))
 	defer timer.Stop()
 	select {
 	case rsp := <-st.ch:

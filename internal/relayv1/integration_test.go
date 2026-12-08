@@ -1177,3 +1177,31 @@ func TestWSSRelayAuthOversizedPreludeRejected(t *testing.T) {
 		t.Fatalf("oversized relay-auth prelude remained open")
 	}
 }
+
+func TestPairingUploadReadDeadline(t *testing.T) {
+	svc := startTestService(t, nil)
+	registerTestAgent(t, svc, nil)
+	conn, err := tls.Dial("tcp", svc.HTTPSAddr(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	request := "POST /v1/hosts/" + testHostID + "/pair/v1/start HTTP/1.1\r\n" +
+		"Host: " + svc.HTTPSAddr() + "\r\n" +
+		"Authorization: Bearer " + testClientToken + "\r\n" +
+		"Content-Length: 16\r\n" +
+		"Connection: close\r\n\r\n" +
+		"x"
+	if _, err := conn.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read pairing response: %v", err)
+	}
+	defer rsp.Body.Close()
+	if rsp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("pairing slow upload status %d want %d", rsp.StatusCode, http.StatusRequestTimeout)
+	}
+}
