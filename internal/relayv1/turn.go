@@ -328,6 +328,9 @@ func (g *trackingRelayAddressGenerator) Validate() error {
 }
 
 func (g *trackingRelayAddressGenerator) AllocatePacketConn(conf turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	if conf.Network != "udp4" {
+		return nil, nil, fmt.Errorf("TURN relay allocation network %s is unsupported; only IPv4 UDP is available", conf.Network)
+	}
 	conn, err := net.ListenPacket(conf.Network, net.JoinHostPort(g.listenIP, strconv.Itoa(conf.RequestedPort)))
 	if err != nil {
 		return nil, nil, err
@@ -463,10 +466,11 @@ func (r *Relay) StartTURN(tlsConf *tls.Config, extraTLSListener net.Listener) (*
 		return nil, errors.New("TURN enabled but no TURN listener configured")
 	}
 	server, err := turn.NewServer(turn.ServerConfig{
-		Realm:             r.cfg.TURNRealm,
-		AuthHandler:       r.turnAuth,
-		PacketConnConfigs: packetConfigs,
-		ListenerConfigs:   listenerConfigs,
+		Realm:               r.cfg.TURNRealm,
+		AuthHandler:         r.turnAuth,
+		StrictAddressFamily: true,
+		PacketConnConfigs:   packetConfigs,
+		ListenerConfigs:     listenerConfigs,
 		EventHandler: turn.EventHandler{
 			OnAllocationCreated: func(srcAddr, dstAddr net.Addr, _, username, _ string, relayAddr net.Addr, _ int) {
 				r.mu.Lock()

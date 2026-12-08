@@ -302,3 +302,90 @@ func TestTURNAllocationDeleteDoesNotUntrackOtherTransport(t *testing.T) {
 		t.Fatalf("surviving TCP allocation no longer retains credential")
 	}
 }
+
+func allocateTURNForTest(t *testing.T, turnAddr, username, credential, realm string, packetConn net.PacketConn, family turn.RequestedAddressFamily) (net.PacketConn, error) {
+	t.Helper()
+	client, err := turn.NewClient(&turn.ClientConfig{
+		STUNServerAddr: turnAddr, TURNServerAddr: turnAddr,
+		Username: username, Password: credential, Realm: realm,
+		Conn: packetConn, RequestedAddressFamily: family,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Listen(); err != nil {
+		t.Fatalf("TURN client listen: %v", err)
+	}
+	return client.Allocate()
+}
+
+func testTURNCredential(t *testing.T, svc *Service) (string, string) {
+	t.Helper()
+	servers := svc.Relay.issueICEServers(&relaySession{id: randomID("rs_"), subject: "user@example.com"})
+	for _, ice := range servers {
+		if ice.Username != "" {
+			return ice.Username, ice.Credential
+		}
+	}
+	t.Fatalf("no TURN credential issued: %+v", servers)
+	return "", ""
+}
+
+func freeUDP6TestAddr(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	addr := pc.LocalAddr().String()
+	_ = pc.Close()
+	return addr
+}
+
+func TestTURNIPv6ClientDefaultAllocationUsesIPv4(t *testing.T) {
+	turnAddr := freeUDP6TestAddr(t)
+	svc := startTestService(t, func(cfg *Config) {
+		cfg.TURNUDPAddr = turnAddr
+		cfg.TURNRelayIP = "127.0.0.1"
+	})
+	username, credential := testTURNCredential(t, svc)
+	pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer pc.Close()
+	// Pion's client only puts REQUESTED-ADDRESS-FAMILY on the wire for IPv6.
+	// Requesting IPv4 therefore exercises the server's omitted-attribute default
+	// while still using an IPv6 client-to-TURN-server transport.
+	relayConn, err := allocateTURNForTest(t, turnAddr, username, credential, svc.Relay.cfg.TURNRealm, pc, turn.RequestedAddressFamilyIPv4)
+	if err != nil {
+		t.Fatalf("IPv6 TURN client omitted-family allocation failed: %v", err)
+	}
+	defer relayConn.Close()
+	relayAddr, ok := relayConn.LocalAddr().(*net.UDPAddr)
+	if !ok || relayAddr.IP.To4() == nil {
+		t.Fatalf("omitted-family allocation relay addr %+v is not IPv4 UDP", relayConn.LocalAddr())
+	}
+}
+
+func TestTURNExplicitIPv6AllocationRejected(t *testing.T) {
+	turnAddr := freeUDPTestAddr(t)
+	svc := startTestService(t, func(cfg *Config) {
+		cfg.TURNUDPAddr = turnAddr
+		cfg.TURNRelayIP = "127.0.0.1"
+	})
+	username, credential := testTURNCredential(t, svc)
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if relayConn, err := allocateTURNForTest(t, turnAddr, username, credential, svc.Relay.cfg.TURNRealm, pc, turn.RequestedAddressFamilyIPv6); err == nil {
+		_ = relayConn.Close()
+		t.Fatalf("explicit IPv6 relay allocation succeeded despite IPv4-only relay pool")
+	}
+	if got := svc.Relay.turnTracker.count(); got != 0 {
+		t.Fatalf("rejected IPv6 allocation retained %d relay sockets", got)
+	}
+}
