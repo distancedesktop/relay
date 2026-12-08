@@ -448,7 +448,7 @@ func (r *Relay) StartTURN(tlsConf *tls.Config, extraTLSListener net.Listener) (*
 			}
 			return nil, fmt.Errorf("TURN TLS listen: %w", err)
 		}
-		tlsLn := tls.NewListener(ln, tlsConf.Clone())
+		tlsLn := newEagerTLSListener(ln, tlsConf)
 		closers = append(closers, tlsLn)
 		listenerConfigs = append(listenerConfigs, turn.ListenerConfig{
 			Listener: tlsLn, RelayAddressGenerator: gen, PermissionHandler: permission,
