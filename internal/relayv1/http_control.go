@@ -319,15 +319,33 @@ func (c *signalingClient) sendOrDrop(v any) {
 func (c *signalingClient) close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		_ = c.conn.Close()
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
 	})
 }
 
 func (c *signalingClient) writer() {
+	interval := time.Second
+	if c.relay != nil && c.relay.cfg.HeartbeatInterval > 0 {
+		interval = c.relay.cfg.HeartbeatInterval
+	}
+	pings := time.NewTicker(interval)
+	defer pings.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
+		case <-pings.C:
+			// WebSocket ping/pong is transport-level liveness, not a Distance
+			// JSON message. It gives replacement signaling connections a bounded
+			// recovery path without letting a simultaneous live viewer steal a
+			// session.
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+				c.close()
+				return
+			}
 		case v := <-c.sendCh:
 			b, err := json.Marshal(v)
 			if err != nil {
@@ -361,7 +379,18 @@ func (r *Relay) unregisterSignalingClient(c *signalingClient) {
 	r.mu.Lock()
 	delete(r.signalingClients, c)
 	for _, s := range r.sessions {
-		s.detachClient(c)
+		if !s.detachClient(c) {
+			continue
+		}
+		// A replacement that was previously prevented from stealing this active
+		// session may adopt it once the old signaling connection is actually
+		// gone. This also covers reconnects that arrived before TCP/WebSocket
+		// liveness detection removed the stale socket.
+		for candidate := range r.signalingClients {
+			if candidate.subject == s.subject && s.attachClientIfNone(candidate) {
+				break
+			}
+		}
 	}
 	r.mu.Unlock()
 	c.close()
@@ -401,16 +430,25 @@ func (r *Relay) handleSignal(w http.ResponseWriter, req *http.Request, limiter *
 		relay: r, conn: conn, subject: subject,
 		sendCh: make(chan any, 64), done: make(chan struct{}),
 	}
+	readTimeout := 3 * r.cfg.HeartbeatInterval
+	extendReadDeadline := func() {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	}
+	conn.SetPongHandler(func(string) error {
+		extendReadDeadline()
+		return nil
+	})
+	extendReadDeadline()
 	go client.writer()
 	client.sendOrDrop(AuthOK{Type: "auth-ok", Subject: subject})
 	r.registerSignalingClient(client)
 	defer r.unregisterSignalingClient(client)
-	_ = conn.SetReadDeadline(time.Time{})
 	for {
 		mt, b, err := conn.ReadMessage()
 		if err != nil {
 			return
 		}
+		extendReadDeadline()
 		if mt != websocket.TextMessage || len(b) == 0 {
 			continue
 		}

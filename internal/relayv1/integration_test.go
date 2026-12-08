@@ -1281,3 +1281,17 @@ func TestFailureReportForCompletedWinnerReleasesSession(t *testing.T) {
 		return svc.Relay.sessions[plan.RelaySessionID] == nil
 	})
 }
+
+func TestSignalingStaleSocketTimesOut(t *testing.T) {
+	svc := startTestService(t, func(cfg *Config) { cfg.HeartbeatInterval = 50 * time.Millisecond })
+	client := connectSignaling(t, svc)
+	defer client.conn.Close()
+	// Do not read again. A live WebSocket peer processes ping/pong while reading;
+	// a network-loss stale peer cannot. The server must bound that state instead
+	// of leaving the dead socket registered forever.
+	waitForCondition(t, "stale signaling socket timeout", func() bool {
+		svc.Relay.mu.Lock()
+		defer svc.Relay.mu.Unlock()
+		return len(svc.Relay.signalingClients) == 0
+	})
+}

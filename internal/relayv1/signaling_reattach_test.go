@@ -27,12 +27,11 @@ func TestSecondViewerDoesNotStealAttachedSession(t *testing.T) {
 		t.Fatalf("second simultaneous viewer stole attached session")
 	}
 
-	s.detachClient(first)
-	r.registerSignalingClient(second)
+	r.unregisterSignalingClient(first)
 	s.clientMu.Lock()
 	got = s.client
 	s.clientMu.Unlock()
 	if got != second {
-		t.Fatalf("viewer could not adopt session after first detached")
+		t.Fatalf("already-connected replacement did not adopt session after first detached")
 	}
 }

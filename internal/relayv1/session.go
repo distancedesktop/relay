@@ -158,12 +158,14 @@ func (s *relaySession) attachClientIfNone(c *signalingClient) bool {
 	return true
 }
 
-func (s *relaySession) detachClient(c *signalingClient) {
+func (s *relaySession) detachClient(c *signalingClient) bool {
 	s.clientMu.Lock()
-	if s.client == c {
+	detached := s.client == c
+	if detached {
 		s.client = nil
 	}
 	s.clientMu.Unlock()
+	return detached
 }
 
 func (s *relaySession) sendClient(v any) {
