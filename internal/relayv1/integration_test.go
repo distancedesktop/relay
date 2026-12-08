@@ -1220,3 +1220,24 @@ func TestDisabledTURNIssuesNoICEServers(t *testing.T) {
 		t.Fatalf("disabled TURN issued unusable ICE servers: %+v", servers)
 	}
 }
+
+func TestTCPOnlyTURNICEConfigurationIsUsable(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PublicHost = "relay.example"
+	cfg.TURNUDPAddr = ""
+	cfg.TURNTLSAddr = ""
+	cfg.TCPDemuxAddr = ""
+	cfg.ClientTokens = map[string]string{"client": "subject"}
+	cfg.EnrollmentTokens = map[string]string{"enroll": "host_test"}
+	r, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := r.issueICEServers(&relaySession{id: "rs_test", subject: "subject"})
+	if len(servers) != 1 || len(servers[0].URLs) != 1 || servers[0].URLs[0] != "turn:relay.example:3478?transport=tcp" {
+		t.Fatalf("TCP-only TURN ICE servers unusable: %+v", servers)
+	}
+	if servers[0].Username == "" || servers[0].Credential == "" {
+		t.Fatalf("TCP-only TURN ICE server missing credentials: %+v", servers[0])
+	}
+}

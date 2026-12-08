@@ -56,6 +56,10 @@ func (r *Relay) issueICEServers(s *relaySession) []ICEServer {
 		turnUDP := "turn:" + net.JoinHostPort(host, portOrDefault(r.cfg.TURNUDPAddr, "3478"))
 		out = append(out, ICEServer{URLs: []string{turnUDP}, Username: cred.username, Credential: cred.password})
 	}
+	if r.cfg.TURNTCPAddr != "" {
+		turnTCP := "turn:" + net.JoinHostPort(host, portOrDefault(r.cfg.TURNTCPAddr, "3478")) + "?transport=tcp"
+		out = append(out, ICEServer{URLs: []string{turnTCP}, Username: cred.username, Credential: cred.password})
+	}
 	turnsPort := ""
 	if r.cfg.TCPDemuxAddr != "" {
 		turnsPort = portOrDefault(r.cfg.TCPDemuxAddr, "443")
