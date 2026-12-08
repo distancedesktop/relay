@@ -1,0 +1,195 @@
+package relayv1
+
+import (
+	"bufio"
+	"crypto/tls"
+	"fmt"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/pion/stun/v3"
+	"github.com/pion/turn/v4"
+)
+
+func netParseIPTest(t *testing.T, s string) net.IP {
+	t.Helper()
+	ip := net.ParseIP(s)
+	if ip == nil {
+		t.Fatalf("bad test IP %s", s)
+	}
+	return ip
+}
+
+func startDemuxService(t *testing.T) *Service {
+	t.Helper()
+	return startTestService(t, func(cfg *Config) {
+		cfg.HTTPSAddr = ""
+		cfg.TCPDemuxAddr = "127.0.0.1:0"
+	})
+}
+
+func tlsDialTest(t *testing.T, addr string, protos []string) *tls.Conn {
+	t.Helper()
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: protos})
+	if err != nil {
+		t.Fatalf("tls dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestTCPDemuxHTTPALPNAndNoALPN(t *testing.T) {
+	svc := startDemuxService(t)
+	addr := svc.HTTPSAddr()
+
+	for name, protos := range map[string][]string{
+		"http1-alpn": {"http/1.1"},
+		"no-alpn":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := tlsDialTest(t, addr, protos)
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, err := fmt.Fprintf(conn, "GET /v1/hosts HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("read HTTP response: %v", err)
+			}
+			rsp.Body.Close()
+			if rsp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("HTTP status %d want 401", rsp.StatusCode)
+			}
+		})
+	}
+}
+
+func TestTCPDemuxTURNALPNAndNoALPN(t *testing.T) {
+	svc := startDemuxService(t)
+	addr := svc.HTTPSAddr()
+
+	for name, protos := range map[string][]string{
+		"turn-alpn": {"stun.turn"},
+		"no-alpn":   nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := tlsDialTest(t, addr, protos)
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			msg := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+			if _, err := conn.Write(msg.Raw); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 20)
+			if _, err := conn.Read(buf); err != nil {
+				t.Fatalf("read STUN response: %v", err)
+			}
+			if !stunMagic(buf) {
+				t.Fatalf("response is not STUN: %x", buf)
+			}
+			if buf[0] != 0x01 || buf[1] != 0x01 {
+				t.Fatalf("STUN response type %x %x, want binding success", buf[0], buf[1])
+			}
+		})
+	}
+}
+
+func TestTURNPeerDenyRules(t *testing.T) {
+	cfg := testConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	denied := []string{"127.0.0.1", "10.1.2.3", "192.168.1.10", "169.254.169.254", "100.64.1.1", "224.0.0.1", "::1", "fe80::1", "fc00::1", "ff02::1"}
+	for _, s := range denied {
+		ip := netParseIPTest(t, s)
+		if r.allowTURNPeer(nil, ip) {
+			t.Fatalf("%s was not denied", s)
+		}
+	}
+	if !r.allowTURNPeer(nil, netParseIPTest(t, "8.8.8.8")) {
+		t.Fatalf("public peer denied")
+	}
+}
+
+func freeUDPTestAddr(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	_ = pc.Close()
+	return addr
+}
+
+func TestTURNAllocationWithIssuedCredential(t *testing.T) {
+	turnAddr := freeUDPTestAddr(t)
+	svc := startTestService(t, func(cfg *Config) {
+		cfg.TURNUDPAddr = turnAddr
+		cfg.TURNRelayIP = "127.0.0.1"
+	})
+	s := &relaySession{id: randomID("rs_"), subject: "user@example.com"}
+	servers := svc.Relay.issueICEServers(s)
+	var username, credential string
+	for _, ice := range servers {
+		if ice.Username != "" {
+			username, credential = ice.Username, ice.Credential
+			break
+		}
+	}
+	if username == "" || credential == "" {
+		t.Fatalf("no TURN credential issued: %+v", servers)
+	}
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := turn.NewClient(&turn.ClientConfig{
+		STUNServerAddr: turnAddr, TURNServerAddr: turnAddr,
+		Username: username, Password: credential, Realm: svc.Relay.cfg.TURNRealm,
+		Conn: pc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Listen(); err != nil {
+		t.Fatalf("TURN client listen: %v", err)
+	}
+	relayConn, err := client.Allocate()
+	if err != nil {
+		t.Fatalf("TURN allocate: %v", err)
+	}
+	defer relayConn.Close()
+	if relayConn.LocalAddr() == nil {
+		t.Fatalf("allocation missing relayed address")
+	}
+
+	badPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badClient, err := turn.NewClient(&turn.ClientConfig{
+		STUNServerAddr: turnAddr, TURNServerAddr: turnAddr,
+		Username: username, Password: "wrong", Realm: svc.Relay.cfg.TURNRealm,
+		Conn: badPC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badClient.Close()
+	if err := badClient.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badClient.Allocate(); err == nil {
+		t.Fatalf("TURN allocate succeeded with wrong credential")
+	}
+}
