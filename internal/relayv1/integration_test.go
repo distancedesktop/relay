@@ -1162,3 +1162,18 @@ func TestDefaultICEServersIncludeTCP443Turns(t *testing.T) {
 		t.Fatalf("missing mandatory TCP443 TURNS URL: %+v", servers)
 	}
 }
+
+func TestWSSRelayAuthOversizedPreludeRejected(t *testing.T) {
+	f := setupRelayedWSS(t, nil)
+	conn := dialWS(t, wsBaseURL(f.svc)+"/v1/client/ws", nil)
+	oversized := make([]byte, HandshakeMaxSize+1)
+	copy(oversized, []byte(`{"type":"relay-auth"`))
+	// The server may close while the client is still writing; either outcome is
+	// fine as long as the connection is not admitted.
+	_ = conn.WriteMessage(websocket.TextMessage, oversized)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, _, err := conn.ReadMessage()
+	if err == nil {
+		t.Fatalf("oversized relay-auth prelude remained open")
+	}
+}

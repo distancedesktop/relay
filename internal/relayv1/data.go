@@ -246,12 +246,20 @@ func (r *Relay) handleClientWS(w http.ResponseWriter, req *http.Request, limiter
 	}
 	leg := wsDataLeg(conn, req.RemoteAddr)
 	_ = conn.SetReadDeadline(time.Now().Add(r.cfg.PreludeTimeout))
-	mt, b, err := conn.ReadMessage()
+	mt, reader, err := conn.NextReader()
 	if err != nil || mt != websocket.TextMessage {
 		leg.close()
 		return
 	}
+	// Never buffer the unauthenticated first message in full. Read at most one
+	// byte past the relay-auth cap so an oversized prelude is rejected with
+	// bounded memory even before readRelayAuthMessage can inspect it.
+	b, err := io.ReadAll(io.LimitReader(reader, int64(HandshakeMaxSize)+1))
 	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		leg.close()
+		return
+	}
 	auth, err := readRelayAuthMessage(b)
 	if err != nil {
 		leg.close()
