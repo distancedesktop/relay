@@ -36,11 +36,11 @@ func (r *Relay) issueICEServers(s *relaySession) []ICEServer {
 		host = "localhost"
 	}
 	out := []ICEServer{}
-	if r.cfg.TURNUDPAddr != "" {
-		out = append(out, ICEServer{URLs: []string{"stun:" + net.JoinHostPort(host, portOrDefault(r.cfg.TURNUDPAddr, "3478"))}})
-	}
 	if !r.cfg.EnableTURN {
 		return out
+	}
+	if r.cfg.TURNUDPAddr != "" {
+		out = append(out, ICEServer{URLs: []string{"stun:" + net.JoinHostPort(host, portOrDefault(r.cfg.TURNUDPAddr, "3478"))}})
 	}
 	cred := &turnCredential{
 		username:       randomID("turnu_"),

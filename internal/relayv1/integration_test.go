@@ -1205,3 +1205,18 @@ func TestPairingUploadReadDeadline(t *testing.T) {
 		t.Fatalf("pairing slow upload status %d want %d", rsp.StatusCode, http.StatusRequestTimeout)
 	}
 }
+
+func TestDisabledTURNIssuesNoICEServers(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableTURN = false
+	cfg.ClientTokens = map[string]string{"client": "subject"}
+	cfg.EnrollmentTokens = map[string]string{"enroll": "host_test"}
+	r, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := r.issueICEServers(&relaySession{id: "rs_test", subject: "subject"})
+	if len(servers) != 0 {
+		t.Fatalf("disabled TURN issued unusable ICE servers: %+v", servers)
+	}
+}
