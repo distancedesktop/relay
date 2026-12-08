@@ -21,3 +21,31 @@ func TestLoadConfigFileAllowsFlagSuppliedTokens(t *testing.T) {
 		t.Fatalf("merged token configuration invalid: %v", err)
 	}
 }
+
+func TestTURNRelayIPValidationIsIPv4Only(t *testing.T) {
+	tests := []struct {
+		name    string
+		relayIP string
+		wantErr bool
+	}{
+		{name: "empty auto detection", relayIP: ""},
+		{name: "valid IPv4", relayIP: "192.0.2.10"},
+		{name: "IPv6 loopback", relayIP: "::1", wantErr: true},
+		{name: "IPv6 literal", relayIP: "2001:db8::1", wantErr: true},
+		{name: "IPv4-mapped IPv6", relayIP: "::ffff:192.0.2.1", wantErr: true},
+		{name: "malformed", relayIP: "not-an-ip", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.TURNRelayIP = tt.relayIP
+			err := cfg.Validate()
+			if tt.wantErr && err == nil {
+				t.Fatalf("turn_relay_ip %q accepted", tt.relayIP)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("turn_relay_ip %q rejected: %v", tt.relayIP, err)
+			}
+		})
+	}
+}
