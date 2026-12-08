@@ -220,7 +220,7 @@ func TestTURNAllocationRevocationClosesRelaySocket(t *testing.T) {
 	}
 	tracked := tracker.addConn(pc)
 	port := pc.LocalAddr().(*net.UDPAddr).Port
-	tracker.associate("turnu_test", "rs_test", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	tracker.associate("turnu_test", "rs_test", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	if tracker.count() != 1 {
 		t.Fatalf("tracked allocation count %d want 1", tracker.count())
 	}
@@ -270,5 +270,35 @@ func TestTURNAuthExpiryDistinguishesAllocateFromRefresh(t *testing.T) {
 	attrs.Method = stunv4.MethodAllocate
 	if _, _, ok := r.turnAuth(attrs); !ok {
 		t.Fatalf("unexpired allocation request rejected")
+	}
+}
+
+func TestTURNAllocationDeleteDoesNotUntrackOtherTransport(t *testing.T) {
+	tracker := newTurnAllocationTracker()
+	username := "turnu_shared"
+	udpSrc := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 5000}
+	tcpSrc := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 5000}
+	udpDst := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 3478}
+	tcpDst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 3478}
+	tracker.allocations[45001] = &trackedTURNAllocation{
+		username: username, sessionID: "rs_udp", key: makeTURNAllocationKey(udpSrc, udpDst),
+	}
+	tracker.allocations[45002] = &trackedTURNAllocation{
+		username: username, sessionID: "rs_tcp", key: makeTURNAllocationKey(tcpSrc, tcpDst),
+	}
+
+	tracker.deleteByTuple(username, udpSrc, udpDst)
+	tracker.mu.Lock()
+	_, udpExists := tracker.allocations[45001]
+	_, tcpExists := tracker.allocations[45002]
+	tracker.mu.Unlock()
+	if udpExists {
+		t.Fatalf("UDP allocation remained tracked after delete")
+	}
+	if !tcpExists {
+		t.Fatalf("TCP allocation on same client ip:port was untracked by UDP delete")
+	}
+	if !tracker.hasAnyActiveAllocation(username) {
+		t.Fatalf("surviving TCP allocation no longer retains credential")
 	}
 }

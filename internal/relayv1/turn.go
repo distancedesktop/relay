@@ -147,11 +147,31 @@ func (r *Relay) allowTURNPeer(_ net.Addr, peerIP net.IP) bool {
 	return true
 }
 
+type turnAllocationKey struct {
+	sourceNetwork      string
+	source             string
+	destinationNetwork string
+	destination        string
+}
+
+func makeTURNAllocationKey(source, destination net.Addr) turnAllocationKey {
+	key := turnAllocationKey{}
+	if source != nil {
+		key.sourceNetwork = source.Network()
+		key.source = source.String()
+	}
+	if destination != nil {
+		key.destinationNetwork = destination.Network()
+		key.destination = destination.String()
+	}
+	return key
+}
+
 type trackedTURNAllocation struct {
 	conn      net.PacketConn
 	username  string
 	sessionID string
-	source    string
+	key       turnAllocationKey
 }
 
 // turnAllocationTracker owns the relayed UDP sockets created for TURN
@@ -194,7 +214,7 @@ func (t *turnAllocationTracker) addConn(conn net.PacketConn) net.PacketConn {
 	return tracked
 }
 
-func (t *turnAllocationTracker) associate(username, sessionID string, source, relayAddr net.Addr) {
+func (t *turnAllocationTracker) associate(username, sessionID string, source, destination, relayAddr net.Addr) {
 	if t == nil {
 		return
 	}
@@ -206,7 +226,7 @@ func (t *turnAllocationTracker) associate(username, sessionID string, source, re
 	if alloc := t.allocations[port]; alloc != nil {
 		alloc.username = username
 		alloc.sessionID = sessionID
-		alloc.source = source.String()
+		alloc.key = makeTURNAllocationKey(source, destination)
 	}
 	t.mu.Unlock()
 }
@@ -220,13 +240,14 @@ func (t *turnAllocationTracker) deleteByPort(port int) {
 	t.mu.Unlock()
 }
 
-func (t *turnAllocationTracker) deleteBySource(username string, source net.Addr) {
+func (t *turnAllocationTracker) deleteByTuple(username string, source, destination net.Addr) {
 	if t == nil {
 		return
 	}
+	key := makeTURNAllocationKey(source, destination)
 	t.mu.Lock()
 	for port, alloc := range t.allocations {
-		if alloc.username == username && alloc.source == source.String() {
+		if alloc.username == username && alloc.key == key {
 			delete(t.allocations, port)
 		}
 	}
@@ -249,20 +270,6 @@ func (t *turnAllocationTracker) revokeSession(sessionID string) {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
-}
-
-func (t *turnAllocationTracker) hasActiveAllocation(username string, source net.Addr) bool {
-	if t == nil {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, alloc := range t.allocations {
-		if alloc.username == username && alloc.source == source.String() {
-			return true
-		}
-	}
-	return false
 }
 
 func (t *turnAllocationTracker) hasAnyActiveAllocation(username string) bool {
@@ -461,16 +468,16 @@ func (r *Relay) StartTURN(tlsConf *tls.Config, extraTLSListener net.Listener) (*
 		PacketConnConfigs: packetConfigs,
 		ListenerConfigs:   listenerConfigs,
 		EventHandler: turn.EventHandler{
-			OnAllocationCreated: func(srcAddr, _ net.Addr, _, username, _ string, relayAddr net.Addr, _ int) {
+			OnAllocationCreated: func(srcAddr, dstAddr net.Addr, _, username, _ string, relayAddr net.Addr, _ int) {
 				r.mu.Lock()
 				cred := r.turnCredentials[username]
 				r.mu.Unlock()
 				if cred != nil {
-					r.turnTracker.associate(username, cred.relaySessionID, srcAddr, relayAddr)
+					r.turnTracker.associate(username, cred.relaySessionID, srcAddr, dstAddr, relayAddr)
 				}
 			},
-			OnAllocationDeleted: func(srcAddr, _ net.Addr, _, username, _ string) {
-				r.turnTracker.deleteBySource(username, srcAddr)
+			OnAllocationDeleted: func(srcAddr, dstAddr net.Addr, _, username, _ string) {
+				r.turnTracker.deleteByTuple(username, srcAddr, dstAddr)
 			},
 		},
 	})
