@@ -142,6 +142,22 @@ func (s *relaySession) attachClient(c *signalingClient) {
 	}
 }
 
+func (s *relaySession) attachClientIfNone(c *signalingClient) bool {
+	s.clientMu.Lock()
+	if s.client != nil {
+		s.clientMu.Unlock()
+		return false
+	}
+	s.client = c
+	pending := append([]any(nil), s.pending...)
+	s.pending = nil
+	s.clientMu.Unlock()
+	for _, v := range pending {
+		c.sendOrDrop(v)
+	}
+	return true
+}
+
 func (s *relaySession) detachClient(c *signalingClient) {
 	s.clientMu.Lock()
 	if s.client == c {

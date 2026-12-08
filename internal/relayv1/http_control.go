@@ -341,7 +341,11 @@ func (r *Relay) registerSignalingClient(c *signalingClient) {
 	r.signalingClients[c] = struct{}{}
 	for _, s := range r.sessions {
 		if s.subject == c.subject {
-			s.attachClient(c)
+			// Account tokens authenticate a user, not an individual viewer
+			// connection. A second simultaneous viewer must not steal an active
+			// session from the first; it may adopt it only after the first
+			// signaling connection has detached.
+			s.attachClientIfNone(c)
 		}
 	}
 	r.mu.Unlock()
