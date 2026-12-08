@@ -52,6 +52,7 @@ type Relay struct {
 	pairRequests     map[string]*pairRequestState
 	signalingClients map[*signalingClient]struct{}
 	turnCredentials  map[string]*turnCredential
+	turnTracker      *turnAllocationTracker
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -71,6 +72,7 @@ func NewRelay(cfg Config) (*Relay, error) {
 		pairRequests:     make(map[string]*pairRequestState),
 		signalingClients: make(map[*signalingClient]struct{}),
 		turnCredentials:  make(map[string]*turnCredential),
+		turnTracker:      newTurnAllocationTracker(),
 		closed:           make(chan struct{}),
 	}
 	go r.expiryLoop()
@@ -287,6 +289,10 @@ func (r *Relay) revokeTURNCredentialsLocked(relaySessionID string) {
 			delete(r.turnCredentials, username)
 		}
 	}
+	// Credentials alone do not stop an already-created allocation. Close the
+	// relayed UDP sockets owned by this session as well; their allocation read
+	// loops then remove permissions/channels through Pion's normal cleanup.
+	r.turnTracker.revokeSession(relaySessionID)
 }
 
 func (r *Relay) expiryLoop() {

@@ -172,6 +172,23 @@ func TestTURNAllocationWithIssuedCredential(t *testing.T) {
 	if relayConn.LocalAddr() == nil {
 		t.Fatalf("allocation missing relayed address")
 	}
+	waitForCondition(t, "TURN allocation session tracking", func() bool {
+		svc.Relay.turnTracker.mu.Lock()
+		defer svc.Relay.turnTracker.mu.Unlock()
+		for _, alloc := range svc.Relay.turnTracker.allocations {
+			if alloc.sessionID == s.id && alloc.username == username {
+				return true
+			}
+		}
+		return false
+	})
+	svc.Relay.mu.Lock()
+	svc.Relay.sessions[s.id] = s
+	svc.Relay.mu.Unlock()
+	svc.Relay.removeSession(s.id)
+	waitForCondition(t, "TURN allocation revocation", func() bool {
+		return svc.Relay.turnTracker.count() == 0
+	})
 
 	badPC, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -191,5 +208,27 @@ func TestTURNAllocationWithIssuedCredential(t *testing.T) {
 	}
 	if _, err := badClient.Allocate(); err == nil {
 		t.Fatalf("TURN allocate succeeded with wrong credential")
+	}
+}
+
+func TestTURNAllocationRevocationClosesRelaySocket(t *testing.T) {
+	tracker := newTurnAllocationTracker()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracked := tracker.addConn(pc)
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	tracker.associate("turnu_test", "rs_test", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if tracker.count() != 1 {
+		t.Fatalf("tracked allocation count %d want 1", tracker.count())
+	}
+	tracker.revokeSession("rs_test")
+	if tracker.count() != 0 {
+		t.Fatalf("tracked allocation count after revoke %d want 0", tracker.count())
+	}
+	_ = tracked.SetDeadline(time.Now().Add(time.Second))
+	if _, err := tracked.WriteTo([]byte{1}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}); err == nil {
+		t.Fatalf("revoked relay socket still writes")
 	}
 }

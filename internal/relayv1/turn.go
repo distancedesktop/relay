@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/pion/turn/v4"
@@ -141,6 +143,171 @@ func (r *Relay) allowTURNPeer(_ net.Addr, peerIP net.IP) bool {
 	return true
 }
 
+type trackedTURNAllocation struct {
+	conn      net.PacketConn
+	username  string
+	sessionID string
+	source    string
+}
+
+// turnAllocationTracker owns the relayed UDP sockets created for TURN
+// allocations. Pion intentionally does not expose its allocation manager, so
+// the relay tracks sockets at the relay-address-generator boundary and uses
+// Pion's allocation events to bind them back to relay sessions.
+type turnAllocationTracker struct {
+	mu          sync.Mutex
+	allocations map[int]*trackedTURNAllocation // keyed by relay UDP port
+}
+
+func newTurnAllocationTracker() *turnAllocationTracker {
+	return &turnAllocationTracker{allocations: make(map[int]*trackedTURNAllocation)}
+}
+
+func turnAddrPort(addr net.Addr) (int, bool) {
+	if udp, ok := addr.(*net.UDPAddr); ok {
+		return udp.Port, true
+	}
+	_, text, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return 0, false
+	}
+	port, err := strconv.Atoi(text)
+	return port, err == nil
+}
+
+func (t *turnAllocationTracker) addConn(conn net.PacketConn) net.PacketConn {
+	if t == nil {
+		return conn
+	}
+	udp, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return conn
+	}
+	tracked := &trackedTURNPacketConn{PacketConn: conn, tracker: t, port: udp.Port}
+	t.mu.Lock()
+	t.allocations[udp.Port] = &trackedTURNAllocation{conn: tracked}
+	t.mu.Unlock()
+	return tracked
+}
+
+func (t *turnAllocationTracker) associate(username, sessionID string, source, relayAddr net.Addr) {
+	if t == nil {
+		return
+	}
+	port, ok := turnAddrPort(relayAddr)
+	if !ok {
+		return
+	}
+	t.mu.Lock()
+	if alloc := t.allocations[port]; alloc != nil {
+		alloc.username = username
+		alloc.sessionID = sessionID
+		alloc.source = source.String()
+	}
+	t.mu.Unlock()
+}
+
+func (t *turnAllocationTracker) deleteByPort(port int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.allocations, port)
+	t.mu.Unlock()
+}
+
+func (t *turnAllocationTracker) deleteBySource(username string, source net.Addr) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	for port, alloc := range t.allocations {
+		if alloc.username == username && alloc.source == source.String() {
+			delete(t.allocations, port)
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *turnAllocationTracker) revokeSession(sessionID string) {
+	if t == nil || sessionID == "" {
+		return
+	}
+	t.mu.Lock()
+	conns := make([]net.PacketConn, 0)
+	for port, alloc := range t.allocations {
+		if alloc.sessionID == sessionID {
+			conns = append(conns, alloc.conn)
+			delete(t.allocations, port)
+		}
+	}
+	t.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+func (t *turnAllocationTracker) count() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.allocations)
+}
+
+type trackedTURNPacketConn struct {
+	net.PacketConn
+	tracker *turnAllocationTracker
+	port    int
+	once    sync.Once
+	err     error
+}
+
+func (c *trackedTURNPacketConn) Close() error {
+	c.once.Do(func() {
+		c.tracker.deleteByPort(c.port)
+		c.err = c.PacketConn.Close()
+	})
+	return c.err
+}
+
+// trackingRelayAddressGenerator is RelayAddressGeneratorStatic plus ownership
+// tracking. It still allocates one OS UDP socket per TURN allocation, but keeps
+// enough metadata for the relay to revoke that socket when its session ends.
+type trackingRelayAddressGenerator struct {
+	relayIP  net.IP
+	listenIP string
+	tracker  *turnAllocationTracker
+}
+
+func (g *trackingRelayAddressGenerator) Validate() error {
+	if g.relayIP == nil || g.listenIP == "" || g.tracker == nil {
+		return errors.New("invalid tracking TURN relay address generator")
+	}
+	return nil
+}
+
+func (g *trackingRelayAddressGenerator) AllocatePacketConn(network string, requestedPort int) (net.PacketConn, net.Addr, error) {
+	conn, err := net.ListenPacket(network, net.JoinHostPort(g.listenIP, strconv.Itoa(requestedPort)))
+	if err != nil {
+		return nil, nil, err
+	}
+	udp, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		_ = conn.Close()
+		return nil, nil, errors.New("TURN relay packet connection is not UDP")
+	}
+	tracked := g.tracker.addConn(conn)
+	relayAddr := *udp
+	relayAddr.IP = g.relayIP
+	return tracked, &relayAddr, nil
+}
+
+func (g *trackingRelayAddressGenerator) AllocateConn(string, int) (net.Conn, net.Addr, error) {
+	return nil, nil, errors.New("TCP TURN relay allocations are not supported")
+}
+
 type TurnService struct {
 	server  *turn.Server
 	closers []ioCloser
@@ -201,7 +368,7 @@ func (r *Relay) StartTURN(tlsConf *tls.Config, extraTLSListener net.Listener) (*
 		relayIP = firstUsableIPv4()
 	}
 	listenIP := "0.0.0.0"
-	gen := &turn.RelayAddressGeneratorStatic{RelayAddress: relayIP, Address: listenIP}
+	gen := &trackingRelayAddressGenerator{relayIP: relayIP, listenIP: listenIP, tracker: r.turnTracker}
 	permission := turn.PermissionHandler(r.allowTURNPeer)
 	packetConfigs := []turn.PacketConnConfig{}
 	listenerConfigs := []turn.ListenerConfig{}
@@ -257,6 +424,19 @@ func (r *Relay) StartTURN(tlsConf *tls.Config, extraTLSListener net.Listener) (*
 		AuthHandler:       r.turnAuth,
 		PacketConnConfigs: packetConfigs,
 		ListenerConfigs:   listenerConfigs,
+		EventHandler: turn.EventHandler{
+			OnAllocationCreated: func(srcAddr, _ net.Addr, _, username, _ string, relayAddr net.Addr, _ int) {
+				r.mu.Lock()
+				cred := r.turnCredentials[username]
+				r.mu.Unlock()
+				if cred != nil {
+					r.turnTracker.associate(username, cred.relaySessionID, srcAddr, relayAddr)
+				}
+			},
+			OnAllocationDeleted: func(srcAddr, _ net.Addr, _, username, _ string) {
+				r.turnTracker.deleteBySource(username, srcAddr)
+			},
+		},
 	})
 	if err != nil {
 		for _, c := range closers {
