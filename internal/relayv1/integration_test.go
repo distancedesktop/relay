@@ -215,6 +215,48 @@ func TestRegistrationAndHostList(t *testing.T) {
 	}
 }
 
+func TestClientHTTPCORS(t *testing.T) {
+	svc := startTestService(t, nil)
+	for _, path := range []string{"/v1/hosts", "/v1/hosts/host_test/pair/v1/start"} {
+		req, err := http.NewRequest(http.MethodOptions, httpsBaseURL(svc)+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", "https://client.example")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		req.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+		rsp, err := httpClient().Do(req)
+		if err != nil {
+			t.Fatalf("OPTIONS %s: %v", path, err)
+		}
+		rsp.Body.Close()
+		if rsp.StatusCode != http.StatusNoContent {
+			t.Fatalf("OPTIONS %s status %d", path, rsp.StatusCode)
+		}
+		if got := rsp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("OPTIONS %s allow-origin %q", path, got)
+		}
+		if got := rsp.Header.Get("Access-Control-Allow-Headers"); !strings.Contains(got, "authorization") || !strings.Contains(got, "content-type") {
+			t.Fatalf("OPTIONS %s allow-headers %q", path, got)
+		}
+	}
+
+	req, err := http.NewRequest(http.MethodGet, httpsBaseURL(svc)+"/v1/hosts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://client.example")
+	req.Header.Set("Authorization", "Bearer "+testClientToken)
+	rsp, err := httpClient().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp.Body.Close()
+	if got := rsp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("GET hosts allow-origin %q", got)
+	}
+}
+
 type signalingTestClient struct {
 	conn *websocket.Conn
 }

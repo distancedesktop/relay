@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/okdaichi/webtransport-go"
@@ -56,6 +57,25 @@ func loadServiceTLS(cfg Config) (*tls.Config, string, error) {
 	return &tls.Config{Certificates: []tls.Certificate{gen.TLS}, MinVersion: tls.VersionTLS12}, gen.Fingerprint, nil
 }
 
+func clientHTTPCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		// Browser clients are normally self-hosted on an origin distinct from
+		// the relay. These HTTP APIs require an explicit bearer token and accept
+		// no cookies or ambient authority, so cross-origin reads do not expand
+		// the authority of unrelated websites.
+		if req.URL.Path == "/v1/hosts" || strings.HasPrefix(req.URL.Path, "/v1/hosts/") {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type")
+			if req.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
 func NewService(cfg Config) (*Service, error) {
 	relay, err := NewRelay(cfg)
 	if err != nil {
@@ -86,7 +106,7 @@ func NewService(cfg Config) (*Service, error) {
 		relay.handleAgentDataWS(w, req, dataLimiter)
 	})
 	s.httpServer = &http.Server{
-		Handler:           httpMux,
+		Handler:           clientHTTPCORS(httpMux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	if err := http2.ConfigureServer(s.httpServer, &http2.Server{}); err != nil {
