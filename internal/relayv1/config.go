@@ -159,7 +159,10 @@ func LoadConfigFile(path string) (Config, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
-	return cfg, cfg.Validate()
+	// Validation is deliberately left to the caller. The command line merges
+	// token flags after loading JSON, so validating here would reject an
+	// otherwise valid split configuration before those flags can complete it.
+	return cfg, nil
 }
 
 func (c *Config) Validate() error {
