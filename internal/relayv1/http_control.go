@@ -134,22 +134,28 @@ func (r *Relay) handlePairing(w http.ResponseWriter, req *http.Request) {
 	}
 	requestDeadline := nowUTC().Add(r.cfg.PairingTimeout)
 	controller := http.NewResponseController(w)
-	if err := controller.SetReadDeadline(requestDeadline); err == nil {
-		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
-	}
+	deadlineSet := controller.SetReadDeadline(requestDeadline) == nil
 	req.Body = http.MaxBytesReader(w, req.Body, int64(r.cfg.PairingMaxBody)+1)
 	body, err := io.ReadAll(req.Body)
-	if len(body) > r.cfg.PairingMaxBody {
-		writeHTTPError(w, http.StatusRequestEntityTooLarge, "bad-request", "pairing body exceeds 16 KiB")
-		return
-	}
-	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+	if len(body) > r.cfg.PairingMaxBody || err != nil {
+		// net/http drains an unread HTTP/1.1 body before writing the response
+		// on a reusable connection. Keep/expiry the read deadline so that drain
+		// fails immediately instead of waiting for body bytes the client never
+		// sends. Successful complete uploads clear the deadline below.
+		if deadlineSet {
+			_ = controller.SetReadDeadline(time.Now())
+		}
+		if len(body) > r.cfg.PairingMaxBody {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, "bad-request", "pairing body exceeds 16 KiB")
+		} else if errors.Is(err, os.ErrDeadlineExceeded) {
 			writeHTTPError(w, http.StatusRequestTimeout, "expired", "pairing body upload timed out")
 		} else {
 			writeHTTPError(w, http.StatusBadRequest, "bad-request", "pairing body read failed")
 		}
 		return
+	}
+	if deadlineSet {
+		_ = controller.SetReadDeadline(time.Time{})
 	}
 
 	st := &pairRequestState{

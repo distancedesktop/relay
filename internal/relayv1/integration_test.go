@@ -1190,8 +1190,7 @@ func TestPairingUploadReadDeadline(t *testing.T) {
 	request := "POST /v1/hosts/" + testHostID + "/pair/v1/start HTTP/1.1\r\n" +
 		"Host: " + svc.HTTPSAddr() + "\r\n" +
 		"Authorization: Bearer " + testClientToken + "\r\n" +
-		"Content-Length: 16\r\n" +
-		"Connection: close\r\n\r\n" +
+		"Content-Length: 16\r\n\r\n" +
 		"x"
 	if _, err := conn.Write([]byte(request)); err != nil {
 		t.Fatal(err)
