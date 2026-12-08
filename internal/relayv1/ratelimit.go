@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const maxIPRateLimiterEntries = 4096
+
 type ipRateLimiter struct {
 	mu     sync.Mutex
 	rate   float64
@@ -36,6 +38,21 @@ func remoteIP(addr string) string {
 	return host
 }
 
+func (l *ipRateLimiter) pruneLocked(now time.Time) {
+	for key, st := range l.states {
+		if elapsed := now.Sub(st.last).Seconds(); elapsed > 0 {
+			st.tokens += elapsed * l.rate
+			if st.tokens > l.burst {
+				st.tokens = l.burst
+			}
+			st.last = now
+		}
+		if st.tokens >= l.burst {
+			delete(l.states, key)
+		}
+	}
+}
+
 func (l *ipRateLimiter) allow(addr string) bool {
 	if l == nil {
 		return true
@@ -46,6 +63,12 @@ func (l *ipRateLimiter) allow(addr string) bool {
 	defer l.mu.Unlock()
 	st := l.states[key]
 	if st == nil {
+		if len(l.states) >= maxIPRateLimiterEntries {
+			l.pruneLocked(now)
+			if len(l.states) >= maxIPRateLimiterEntries {
+				return false
+			}
+		}
 		st = &rateState{tokens: l.burst, last: now}
 		l.states[key] = st
 	}
@@ -60,14 +83,5 @@ func (l *ipRateLimiter) allow(addr string) bool {
 		return false
 	}
 	st.tokens--
-	// The map is tiny in normal deployments; opportunistically prune entries that
-	// have fully refilled so a scan of many source addresses cannot grow it forever.
-	if len(l.states) > 4096 {
-		for k, v := range l.states {
-			if v.tokens >= l.burst {
-				delete(l.states, k)
-			}
-		}
-	}
 	return true
 }
