@@ -159,6 +159,14 @@ func LoadConfigFile(path string) (Config, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
+	// JSON null is equivalent to omission for these mergeable maps. Keeping
+	// them non-nil lets command-line token flags complete the file safely.
+	if cfg.ClientTokens == nil {
+		cfg.ClientTokens = map[string]string{}
+	}
+	if cfg.EnrollmentTokens == nil {
+		cfg.EnrollmentTokens = map[string]string{}
+	}
 	// Validation is deliberately left to the caller. The command line merges
 	// token flags after loading JSON, so validating here would reject an
 	// otherwise valid split configuration before those flags can complete it.

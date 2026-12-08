@@ -8,7 +8,7 @@ import (
 
 func TestLoadConfigFileAllowsFlagSuppliedTokens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "relay.json")
-	if err := os.WriteFile(path, []byte(`{"https_addr":":0","wt_addr":""}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"https_addr":":0","wt_addr":"","client_tokens":null,"enrollment_tokens":null}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfigFile(path)
