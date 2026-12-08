@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/pion/stun/v3"
-	"github.com/pion/turn/v4"
+	stunv4 "github.com/pion/stun/v4"
+	"github.com/pion/turn/v5"
 )
 
 func netParseIPTest(t *testing.T, s string) net.IP {
@@ -233,7 +234,7 @@ func TestTURNAllocationRevocationClosesRelaySocket(t *testing.T) {
 	}
 }
 
-func TestTURNAuthExpiryDistinguishesActiveAllocation(t *testing.T) {
+func TestTURNAuthExpiryDistinguishesAllocateFromRefresh(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.TURNRealm = "test-realm"
 	cfg.ClientTokens = map[string]string{"client-token": "sub_test"}
@@ -251,19 +252,23 @@ func TestTURNAuthExpiryDistinguishesActiveAllocation(t *testing.T) {
 	r.mu.Lock()
 	r.turnCredentials[cred.username] = cred
 	r.mu.Unlock()
-	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, src); ok {
+	attrs := &turn.RequestAttributes{
+		Username: cred.username, Realm: cfg.TURNRealm, SrcAddr: src, Method: stunv4.MethodAllocate,
+	}
+	if _, _, ok := r.turnAuth(attrs); ok {
 		t.Fatalf("new allocation accepted after credential expiry")
 	}
-	r.turnTracker.mu.Lock()
-	r.turnTracker.allocations[45000] = &trackedTURNAllocation{
-		username: cred.username, sessionID: cred.relaySessionID, source: src.String(),
+	attrs.Method = stunv4.MethodRefresh
+	if _, _, ok := r.turnAuth(attrs); !ok {
+		t.Fatalf("allocation refresh rejected after credential expiry")
 	}
-	r.turnTracker.mu.Unlock()
-	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, src); !ok {
-		t.Fatalf("active allocation refresh rejected after credential expiry")
+	attrs.Method = stunv4.MethodCreatePermission
+	if _, _, ok := r.turnAuth(attrs); !ok {
+		t.Fatalf("allocation permission refresh rejected after credential expiry")
 	}
-	otherSrc := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 11), Port: 5000}
-	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, otherSrc); ok {
-		t.Fatalf("new source accepted after credential expiry using another allocation")
+	cred.expiresAt = nowUTC().Add(time.Minute)
+	attrs.Method = stunv4.MethodAllocate
+	if _, _, ok := r.turnAuth(attrs); !ok {
+		t.Fatalf("unexpired allocation request rejected")
 	}
 }

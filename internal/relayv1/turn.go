@@ -9,7 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/turn/v4"
+	"github.com/pion/stun/v4"
+	"github.com/pion/turn/v5"
 )
 
 const turnCredentialLifetime = 10 * time.Minute
@@ -73,25 +74,25 @@ func (r *Relay) issueICEServers(s *relaySession) []ICEServer {
 	return out
 }
 
-func (r *Relay) turnAuth(username, realm string, srcAddr net.Addr) ([]byte, bool) {
-	if realm != r.cfg.TURNRealm {
-		return nil, false
+func (r *Relay) turnAuth(ra *turn.RequestAttributes) (string, []byte, bool) {
+	if ra == nil || ra.Realm != r.cfg.TURNRealm {
+		return "", nil, false
 	}
 	r.mu.Lock()
-	cred := r.turnCredentials[username]
+	cred := r.turnCredentials[ra.Username]
 	r.mu.Unlock()
 	if cred == nil {
-		return nil, false
+		return "", nil, false
 	}
-	// Pion invokes AuthHandler for Allocate and for Refresh/permission/channel
-	// operations without identifying the transaction type. An existing
-	// allocation is identified by the authenticated username and its client
-	// source address; those operations stay valid for the allocation's life,
-	// while new allocations are cut off exactly at credential issuance expiry.
-	if nowUTC().After(cred.expiresAt) && !r.turnTracker.hasActiveAllocation(username, srcAddr) {
-		return nil, false
+	// Pion v5 exposes the TURN method before authentication. New allocations
+	// stop exactly at credential issuance expiry, while Refresh,
+	// CreatePermission, and ChannelBind remain usable for allocations that
+	// already exist. Pion validates the allocation five-tuple and user ID for
+	// those methods after authentication.
+	if nowUTC().After(cred.expiresAt) && ra.Method == stun.MethodAllocate {
+		return "", nil, false
 	}
-	return turn.GenerateAuthKey(username, realm, cred.password), true
+	return ra.Username, turn.GenerateAuthKey(ra.Username, ra.Realm, cred.password), true
 }
 
 func cidrMust(cidr string) *net.IPNet {
@@ -319,8 +320,8 @@ func (g *trackingRelayAddressGenerator) Validate() error {
 	return nil
 }
 
-func (g *trackingRelayAddressGenerator) AllocatePacketConn(network string, requestedPort int) (net.PacketConn, net.Addr, error) {
-	conn, err := net.ListenPacket(network, net.JoinHostPort(g.listenIP, strconv.Itoa(requestedPort)))
+func (g *trackingRelayAddressGenerator) AllocatePacketConn(conf turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	conn, err := net.ListenPacket(conf.Network, net.JoinHostPort(g.listenIP, strconv.Itoa(conf.RequestedPort)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -335,8 +336,12 @@ func (g *trackingRelayAddressGenerator) AllocatePacketConn(network string, reque
 	return tracked, &relayAddr, nil
 }
 
-func (g *trackingRelayAddressGenerator) AllocateConn(string, int) (net.Conn, net.Addr, error) {
+func (g *trackingRelayAddressGenerator) AllocateListener(turn.AllocateListenerConfig) (net.Listener, net.Addr, error) {
 	return nil, nil, errors.New("TCP TURN relay allocations are not supported")
+}
+
+func (g *trackingRelayAddressGenerator) AllocateConn(turn.AllocateConnConfig) (net.Conn, error) {
+	return nil, errors.New("TCP TURN relay connections are not supported")
 }
 
 type TurnService struct {
