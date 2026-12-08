@@ -232,3 +232,38 @@ func TestTURNAllocationRevocationClosesRelaySocket(t *testing.T) {
 		t.Fatalf("revoked relay socket still writes")
 	}
 }
+
+func TestTURNAuthExpiryDistinguishesActiveAllocation(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TURNRealm = "test-realm"
+	cfg.ClientTokens = map[string]string{"client-token": "sub_test"}
+	cfg.EnrollmentTokens = map[string]string{"enroll-token": testHostID}
+	r, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	src := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 5000}
+	cred := &turnCredential{
+		username: "turnu_expiry", password: "secret", relaySessionID: "rs_expiry",
+		expiresAt: nowUTC().Add(-time.Second),
+	}
+	r.mu.Lock()
+	r.turnCredentials[cred.username] = cred
+	r.mu.Unlock()
+	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, src); ok {
+		t.Fatalf("new allocation accepted after credential expiry")
+	}
+	r.turnTracker.mu.Lock()
+	r.turnTracker.allocations[45000] = &trackedTURNAllocation{
+		username: cred.username, sessionID: cred.relaySessionID, source: src.String(),
+	}
+	r.turnTracker.mu.Unlock()
+	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, src); !ok {
+		t.Fatalf("active allocation refresh rejected after credential expiry")
+	}
+	otherSrc := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 11), Port: 5000}
+	if _, ok := r.turnAuth(cred.username, cfg.TURNRealm, otherSrc); ok {
+		t.Fatalf("new source accepted after credential expiry using another allocation")
+	}
+}

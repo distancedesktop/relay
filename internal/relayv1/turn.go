@@ -69,7 +69,7 @@ func (r *Relay) issueICEServers(s *relaySession) []ICEServer {
 	return out
 }
 
-func (r *Relay) turnAuth(username, realm string, _ net.Addr) ([]byte, bool) {
+func (r *Relay) turnAuth(username, realm string, srcAddr net.Addr) ([]byte, bool) {
 	if realm != r.cfg.TURNRealm {
 		return nil, false
 	}
@@ -79,13 +79,12 @@ func (r *Relay) turnAuth(username, realm string, _ net.Addr) ([]byte, bool) {
 	if cred == nil {
 		return nil, false
 	}
-	// Pion invokes AuthHandler on the long-term credential path without saying
-	// whether this is Allocate or a Refresh/permission/channel operation on an
-	// existing allocation. To avoid violating the requirement that existing
-	// allocations remain refreshable, the key remains usable for one normal
-	// allocation lifetime after issuance expiry. The tradeoff is documented in
-	// README: new allocations are not precisely cut off at issuance expiry.
-	if nowUTC().After(cred.expiresAt.Add(10 * time.Minute)) {
+	// Pion invokes AuthHandler for Allocate and for Refresh/permission/channel
+	// operations without identifying the transaction type. An existing
+	// allocation is identified by the authenticated username and its client
+	// source address; those operations stay valid for the allocation's life,
+	// while new allocations are cut off exactly at credential issuance expiry.
+	if nowUTC().After(cred.expiresAt) && !r.turnTracker.hasActiveAllocation(username, srcAddr) {
 		return nil, false
 	}
 	return turn.GenerateAuthKey(username, realm, cred.password), true
@@ -245,6 +244,34 @@ func (t *turnAllocationTracker) revokeSession(sessionID string) {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
+}
+
+func (t *turnAllocationTracker) hasActiveAllocation(username string, source net.Addr) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, alloc := range t.allocations {
+		if alloc.username == username && alloc.source == source.String() {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *turnAllocationTracker) hasAnyActiveAllocation(username string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, alloc := range t.allocations {
+		if alloc.username == username {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *turnAllocationTracker) count() int {

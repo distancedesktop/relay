@@ -323,7 +323,7 @@ func (r *Relay) expireOnce() {
 		}
 	}
 	for username, cred := range r.turnCredentials {
-		if now.After(cred.expiresAt.Add(10 * time.Minute)) {
+		if now.After(cred.expiresAt) && !r.turnTracker.hasAnyActiveAllocation(username) {
 			delete(r.turnCredentials, username)
 		}
 	}
