@@ -65,11 +65,12 @@ type attemptState struct {
 
 	iceServers []ICEServer
 
-	bytesForwarded  atomic.Uint64
+	accountingMu    sync.Mutex
+	bytesForwarded  uint64
+	rateWindowStart time.Time
+	rateWindowBytes uint64
 	activeStreams   atomic.Int64
 	totalStreams    atomic.Uint64
-	rateWindowStart atomic.Int64
-	rateWindowBytes atomic.Uint64
 }
 
 func (a *attemptState) clientLegEmpty() bool { return a.clientLeg.Load() == nil }
@@ -79,20 +80,28 @@ func (a *attemptState) accountBytes(n int, maxTotal, maxRate uint64) bool {
 	if n <= 0 {
 		return true
 	}
-	total := a.bytesForwarded.Add(uint64(n))
-	if maxTotal != 0 && total > maxTotal {
+	size := uint64(n)
+	a.accountingMu.Lock()
+	defer a.accountingMu.Unlock()
+	if maxTotal != 0 && a.bytesForwarded+size > maxTotal {
 		return false
 	}
 	if maxRate != 0 {
-		now := time.Now().UnixNano()
-		start := a.rateWindowStart.Load()
-		if start == 0 || time.Duration(now-start) > time.Second {
-			a.rateWindowStart.Store(now)
-			a.rateWindowBytes.Store(uint64(n))
-		} else if a.rateWindowBytes.Add(uint64(n)) > maxRate {
-			return false
+		now := time.Now()
+		if a.rateWindowStart.IsZero() || now.Sub(a.rateWindowStart) > time.Second {
+			if size > maxRate {
+				return false
+			}
+			a.rateWindowStart = now
+			a.rateWindowBytes = size
+		} else {
+			if a.rateWindowBytes+size > maxRate {
+				return false
+			}
+			a.rateWindowBytes += size
 		}
 	}
+	a.bytesForwarded += size
 	return true
 }
 
