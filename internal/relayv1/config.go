@@ -208,7 +208,7 @@ func (c *Config) Validate() error {
 	if c.WriteStallTimeout <= 0 {
 		return errors.New("write_stall_timeout must be positive")
 	}
-	if c.TURNRelayIP != "" {
+	if c.EnableTURN && c.TURNRelayIP != "" {
 		addr, err := netip.ParseAddr(c.TURNRelayIP)
 		if err != nil || !addr.Is4() {
 			return errors.New("turn_relay_ip must be empty or a valid IPv4 address")

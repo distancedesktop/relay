@@ -48,4 +48,21 @@ func TestTURNRelayIPValidationIsIPv4Only(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non-IPv4 ignored when TURN disabled", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.EnableTURN = false
+		cfg.TURNRelayIP = "2001:db8::1"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unused turn_relay_ip rejected with TURN disabled: %v", err)
+		}
+	})
+	t.Run("non-IPv4 rejected when TURN enabled", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.EnableTURN = true
+		cfg.TURNRelayIP = "2001:db8::1"
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("non-IPv4 turn_relay_ip accepted with TURN enabled")
+		}
+	})
 }
