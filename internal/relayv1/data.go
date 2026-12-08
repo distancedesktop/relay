@@ -356,6 +356,10 @@ func copyWSMessagePath(dst, src *websocket.Conn, att *attemptState, cfg Config, 
 				break
 			}
 		}
+		// Close flushes any final frame, including an empty message that never
+		// entered the write loop. Re-arm the zero-forward-progress deadline here:
+		// a quiet source must not leave an expired deadline behind for that flush.
+		_ = dst.SetWriteDeadline(time.Now().Add(cfg.WriteStallTimeout))
 		if err := writer.Close(); err != nil {
 			return
 		}

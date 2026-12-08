@@ -458,6 +458,10 @@ func (r *Relay) completeAttempt(msg *ConnectComplete, subject string) error {
 		}
 		return ErrBadRequest
 	}
+	if att.closed.Load() {
+		r.mu.Unlock()
+		return ErrBadRequest
+	}
 	s.completedAttempt = att.id
 	s.expiresAt = time.Time{}
 	closeLegs := make([]*dataLeg, 0, 2*(len(s.attempts)-1))

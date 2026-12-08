@@ -1295,3 +1295,78 @@ func TestSignalingStaleSocketTimesOut(t *testing.T) {
 		return len(svc.Relay.signalingClients) == 0
 	})
 }
+
+func TestWSSEmptyMessageSurvivesSourceIdleGap(t *testing.T) {
+	f := setupRelayedWSS(t, func(cfg *Config) { cfg.WriteStallTimeout = 50 * time.Millisecond })
+	client := dialClientDataWS(t, f.svc, relayAuthFor(f))
+	agent := dialAgentDataWS(t, f.svc, f.prep.AgentDataToken)
+
+	if err := client.WriteMessage(websocket.BinaryMessage, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = agent.SetReadDeadline(time.Now().Add(2 * time.Second))
+	mt, b, err := agent.ReadMessage()
+	if err != nil {
+		t.Fatalf("agent read first message: %v", err)
+	}
+	if mt != websocket.BinaryMessage || len(b) != 1 || b[0] != 1 {
+		t.Fatalf("bad first message type=%d body=%v", mt, b)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	if err := client.WriteMessage(websocket.BinaryMessage, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = agent.SetReadDeadline(time.Now().Add(2 * time.Second))
+	mt, b, err = agent.ReadMessage()
+	if err != nil {
+		t.Fatalf("agent read empty message after source idle gap: %v", err)
+	}
+	if mt != websocket.BinaryMessage || len(b) != 0 {
+		t.Fatalf("bad empty message type=%d body=%v", mt, b)
+	}
+}
+
+func TestConnectCompleteRejectsClosedAttempt(t *testing.T) {
+	f := setupRelayedWSS(t, nil)
+	f.svc.Relay.mu.Lock()
+	s := f.svc.Relay.sessions[f.plan.RelaySessionID]
+	if s == nil {
+		f.svc.Relay.mu.Unlock()
+		t.Fatal("relay session missing")
+	}
+	att := s.attempts[f.cand.AttemptID]
+	if att == nil {
+		f.svc.Relay.mu.Unlock()
+		t.Fatal("relay attempt missing")
+	}
+	att.closed.Store(true)
+	f.svc.Relay.mu.Unlock()
+
+	if err := f.client.conn.WriteJSON(ConnectComplete{
+		Type: "connect-complete", RelaySessionID: f.plan.RelaySessionID,
+		ClientSessionID: "cs_wss", AttemptID: f.cand.AttemptID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var errmsg ErrorMessage
+	f.client.readJSON(t, &errmsg)
+	if errmsg.Type != "error" || errmsg.InResponseTo != "connect-complete" || errmsg.Code != "bad-request" {
+		t.Fatalf("closed attempt completion response %+v", errmsg)
+	}
+
+	f.svc.Relay.mu.Lock()
+	s = f.svc.Relay.sessions[f.plan.RelaySessionID]
+	if s == nil || s.completedAttempt != "" {
+		f.svc.Relay.mu.Unlock()
+		t.Fatalf("closed attempt became completed: %+v", s)
+	}
+	s.expiresAt = time.Now().Add(-time.Second)
+	f.svc.Relay.mu.Unlock()
+	f.svc.Relay.expireOnce()
+	f.svc.Relay.mu.Lock()
+	defer f.svc.Relay.mu.Unlock()
+	if f.svc.Relay.sessions[f.plan.RelaySessionID] != nil {
+		t.Fatal("uncompleted closed-attempt session did not remain expirable")
+	}
+}
