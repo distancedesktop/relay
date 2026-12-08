@@ -493,10 +493,11 @@ func (r *Relay) failAttempt(msg *FailureReport, subject string) error {
 	}
 	r.mu.Lock()
 	att, ok := s.attempts[msg.AttemptID]
-	if !ok || s.completedAttempt == msg.AttemptID {
+	if !ok {
 		r.mu.Unlock()
 		return ErrBadRequest
 	}
+	completedWinner := s.completedAttempt == msg.AttemptID
 	if att.clientToken != "" {
 		delete(r.clientTokens, att.clientToken)
 	}
@@ -511,9 +512,10 @@ func (r *Relay) failAttempt(msg *FailureReport, subject string) error {
 	r.mu.Unlock()
 	clientLeg.close()
 	agentLeg.close()
-	if msg.FailureClass == "forbidden" {
-		// forbidden is terminal for the whole connect intent; transport and
-		// candidate-local e2e-auth failures leave lower-ranked fallbacks usable.
+	if msg.FailureClass == "forbidden" || completedWinner {
+		// forbidden is terminal for the whole connect intent. A failure of the
+		// completed winner is terminal too because completion already released
+		// all fallback candidates; keeping that session would only leak state.
 		r.removeSession(s.id)
 	}
 	return nil

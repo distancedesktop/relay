@@ -1241,3 +1241,44 @@ func TestTCPOnlyTURNICEConfigurationIsUsable(t *testing.T) {
 		t.Fatalf("TCP-only TURN ICE server missing credentials: %+v", servers[0])
 	}
 }
+
+func TestFailureReportForCompletedWinnerReleasesSession(t *testing.T) {
+	svc := startTestService(t, func(cfg *Config) { cfg.WTAddr = "127.0.0.1:0" })
+	agent := registerTestAgent(t, svc, nil)
+	client := connectSignaling(t, svc)
+	if err := client.conn.WriteJSON(ConnectMessage{
+		Type: "connect", HostID: testHostID, ClientSessionID: "cs_winner_failure", Capabilities: []string{"wt", "wss"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agent.next(t, "session-start")
+	var plan CandidatePlan
+	client.readJSON(t, &plan)
+	if len(plan.Candidates) == 0 {
+		t.Fatalf("empty candidate plan")
+	}
+	winner := plan.Candidates[0]
+	if err := client.conn.WriteJSON(ConnectComplete{
+		Type: "connect-complete", RelaySessionID: plan.RelaySessionID,
+		ClientSessionID: "cs_winner_failure", AttemptID: winner.AttemptID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "winner completion", func() bool {
+		svc.Relay.mu.Lock()
+		defer svc.Relay.mu.Unlock()
+		s := svc.Relay.sessions[plan.RelaySessionID]
+		return s != nil && s.completedAttempt == winner.AttemptID
+	})
+	if err := client.conn.WriteJSON(FailureReport{
+		Type: "failure-report", RelaySessionID: plan.RelaySessionID, ClientSessionID: "cs_winner_failure",
+		AttemptID: winner.AttemptID, FailureClass: "transport", Code: "timeout",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "completed winner failure release", func() bool {
+		svc.Relay.mu.Lock()
+		defer svc.Relay.mu.Unlock()
+		return svc.Relay.sessions[plan.RelaySessionID] == nil
+	})
+}
